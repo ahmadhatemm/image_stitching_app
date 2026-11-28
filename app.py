@@ -1,193 +1,664 @@
-import io
+# ============================================================
+# IMAGE STITCHING STUDIO - STREAMLIT APPLICATION
+# ============================================================
 
+import streamlit as st
 import cv2
 import numpy as np
-import streamlit as st
+
 from PIL import Image, ImageOps
+from io import BytesIO
 
 from stitching import stitch_images
 
 
+# ============================================================
+# PAGE CONFIGURATION
+# ============================================================
+
 st.set_page_config(
     page_title="Image Stitching Studio",
-    page_icon="🧩",
-    layout="wide",
+    page_icon="🖼️",
+    layout="wide"
 )
 
-st.title("🧩 Image Stitching Studio")
-st.write(
-    "Upload two overlapping photographs and combine them into one panorama "
-    "using SIFT feature detection, RANSAC alignment, and feather blending."
+
+# ============================================================
+# HELPER FUNCTIONS
+# ============================================================
+
+def convert_upload_to_cv2(uploaded_file):
+    """
+    Read uploaded image, correct EXIF orientation,
+    and convert it to OpenCV BGR format.
+    """
+
+    image = Image.open(uploaded_file)
+
+    image = ImageOps.exif_transpose(image)
+
+    image = image.convert("RGB")
+
+    image_array = np.array(image)
+
+    image_bgr = cv2.cvtColor(
+        image_array,
+        cv2.COLOR_RGB2BGR
+    )
+
+    return image_bgr
+
+
+def display_image(image, caption=None):
+    """Display a BGR OpenCV image using Streamlit."""
+
+    image_rgb = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2RGB
+    )
+
+    st.image(
+        image_rgb,
+        caption=caption,
+        use_container_width=True
+    )
+
+
+def format_dimensions(shape):
+    """Format image dimensions."""
+
+    height, width = shape[:2]
+
+    return f"{width} x {height}"
+
+
+def create_download_image(image):
+    """Encode the final panorama as JPEG."""
+
+    image_rgb = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2RGB
+    )
+
+    pil_image = Image.fromarray(image_rgb)
+
+    buffer = BytesIO()
+
+    pil_image.save(
+        buffer,
+        format="JPEG",
+        quality=95
+    )
+
+    return buffer.getvalue()
+
+
+# ============================================================
+# HEADER
+# ============================================================
+
+st.title("🖼️ Image Stitching Studio")
+
+st.markdown(
+    """
+    Upload two overlapping images and explore the entire
+    computer vision stitching pipeline.
+
+    Each stage displays its actual processing result,
+    from feature detection to the final panorama.
+    """
 )
 
-with st.sidebar:
-    st.header("How it works")
-    st.markdown(
-        """
-        1. Detect visual features in both images.
-        2. Match corresponding features.
-        3. Estimate alignment using RANSAC.
-        4. Warp and blend the images.
-        """
-    )
-    st.caption(
-        "Tip: Use photographs of the same scene with a clear overlapping "
-        "region. Keep the camera position and angle as consistent as possible."
-    )
+st.divider()
+
+
+# ============================================================
+# IMAGE UPLOAD
+# ============================================================
+
+st.header("Step 0 — Upload Images")
 
 col_a, col_b = st.columns(2)
 
 with col_a:
-    st.subheader("Image A")
+
     uploaded_a = st.file_uploader(
-        "Upload the first image",
+        "Upload Image A",
         type=["jpg", "jpeg", "png", "webp"],
-        key="image_a",
+        key="image_a"
     )
 
 with col_b:
-    st.subheader("Image B")
+
     uploaded_b = st.file_uploader(
-        "Upload the second image",
+        "Upload Image B",
         type=["jpg", "jpeg", "png", "webp"],
-        key="image_b",
+        key="image_b"
     )
 
 
-def uploaded_file_to_bgr(uploaded_file):
-    """Decode an uploaded image safely and return an OpenCV BGR array."""
-    raw_bytes = uploaded_file.getvalue()
-    pil_image = Image.open(io.BytesIO(raw_bytes))
-    pil_image = ImageOps.exif_transpose(pil_image).convert("RGB")
-    rgb_array = np.array(pil_image)
-    return cv2.cvtColor(rgb_array, cv2.COLOR_RGB2BGR)
-
+# ============================================================
+# DISPLAY ORIGINAL IMAGES
+# ============================================================
 
 if uploaded_a is not None and uploaded_b is not None:
-    preview_a, preview_b = st.columns(2)
 
-    with preview_a:
-        st.image(uploaded_a, caption="Image A", use_container_width=True)
+    image_a = convert_upload_to_cv2(
+        uploaded_a
+    )
 
-    with preview_b:
-        st.image(uploaded_b, caption="Image B", use_container_width=True)
+    image_b = convert_upload_to_cv2(
+        uploaded_b
+    )
+
+    col_a, col_b = st.columns(2)
+
+    with col_a:
+
+        st.subheader("Image A")
+
+        display_image(
+            image_a,
+            "Original Image A"
+        )
+
+        st.caption(
+            f"Dimensions: {format_dimensions(image_a.shape)}"
+        )
+
+    with col_b:
+
+        st.subheader("Image B")
+
+        display_image(
+            image_b,
+            "Original Image B"
+        )
+
+        st.caption(
+            f"Dimensions: {format_dimensions(image_b.shape)}"
+        )
 
     st.divider()
 
-    if st.button("✨ Stitch Images", type="primary", use_container_width=True):
-        status = st.empty()
-        progress = st.progress(0)
+    # ========================================================
+    # STITCH BUTTON
+    # ========================================================
 
-        stages = [
-            "Detecting SIFT features...",
-            "Matching image features...",
-            "Estimating image alignment (RANSAC)...",
-            "Calculating panorama dimensions...",
-            "Warping the images...",
-            "Balancing image brightness...",
-            "Blending the panorama...",
-            "Cropping empty borders...",
-            "Stitching completed.",
-        ]
-        stage_lookup = {message: i for i, message in enumerate(stages)}
+    if st.button(
+        "🚀 Start Stitching Pipeline",
+        type="primary",
+        use_container_width=True
+    ):
 
-        def update_progress(message):
-            status.info(message)
-            if message in stage_lookup:
-                progress.progress(
-                    int((stage_lookup[message] + 1) / len(stages) * 100)
-                )
+        # Clear previous result
+
+        st.session_state.pop(
+            "stitch_result",
+            None
+        )
+
+        progress_placeholder = st.empty()
+
+        status_placeholder = st.empty()
+
+        progress_messages = []
+
+        def progress_callback(message):
+
+            progress_messages.append(message)
+
+            status_placeholder.info(
+                f"🔄 {message}"
+            )
 
         try:
-            with st.spinner("Processing your images. Large images may take a little while..."):
-                image_a = uploaded_file_to_bgr(uploaded_a)
-                image_b = uploaded_file_to_bgr(uploaded_b)
 
-                panorama, info = stitch_images(
+            with st.spinner(
+                "Processing your images..."
+            ):
+
+                panorama, info, steps = stitch_images(
                     image_a,
                     image_b,
-                    progress_callback=update_progress,
+                    progress_callback=progress_callback
                 )
 
-            progress.progress(100)
-            status.success("Your panorama is ready!")
+            # Save processing results in session state
 
-            st.subheader("Stitched Panorama")
-            panorama_rgb = cv2.cvtColor(panorama, cv2.COLOR_BGR2RGB)
-            st.image(
-                panorama_rgb,
-                caption="Full-resolution stitched panorama",
-                use_container_width=True,
+            st.session_state["stitch_result"] = {
+                "panorama": panorama,
+                "info": info,
+                "steps": steps
+            }
+
+            status_placeholder.success(
+                "✅ Pipeline completed successfully!"
             )
-
-            # Encode the original full-resolution panorama for download.
-            success, encoded = cv2.imencode(
-                ".jpg",
-                panorama,
-                [cv2.IMWRITE_JPEG_QUALITY, 95],
-            )
-
-            if not success:
-                st.error("The panorama was created, but JPEG encoding failed.")
-            else:
-                st.download_button(
-                    label="⬇️ Download Panorama (JPEG)",
-                    data=encoded.tobytes(),
-                    file_name="stitched_panorama.jpg",
-                    mime="image/jpeg",
-                    type="primary",
-                    use_container_width=True,
-                )
-
-            with st.expander("Processing details"):
-                st.write("**Input dimensions (width × height)**")
-                st.write(f"Image A: {info['image_a_size']}")
-                st.write(f"Image B: {info['image_b_size']}")
-
-                st.write("**Feature matching**")
-                st.write(f"Keypoints in A: {info['keypoints_a']:,}")
-                st.write(f"Keypoints in B: {info['keypoints_b']:,}")
-                st.write(f"Candidate pairs: {info['candidate_pairs']:,}")
-                st.write(
-                    "Good matches before limit: "
-                    f"{info['good_matches_before_limit']:,}"
-                )
-                st.write(f"Matches used: {info['matches_used']:,}")
-
-                st.write("**Alignment**")
-                st.write(f"RANSAC inliers: {info['ransac_inliers']:,}")
-                st.write(f"Inlier ratio: {info['inlier_ratio']:.3f}")
-                st.write(
-                    "Overlapping pixels: "
-                    f"{info['overlapping_pixels']:,}"
-                )
-
-                st.write("**Output**")
-                st.write(f"Panorama canvas: {info['panorama_canvas_size']}")
-                st.write(f"Final dimensions: {info['output_size']}")
-
-                if "brightness_gain_bgr" in info:
-                    st.write(
-                        "Brightness gain (B, G, R): "
-                        f"{info['brightness_gain_bgr']}"
-                    )
-
-                if "alignment_warning" in info:
-                    st.warning(info["alignment_warning"])
 
         except Exception as error:
-            progress.empty()
-            status.empty()
-            st.error(f"Could not stitch these images: {error}")
-            st.info(
-                "Try two photographs of the same scene with more overlap, "
-                "clear visual details, and less motion between shots."
+
+            status_placeholder.error(
+                f"❌ Processing failed: {error}"
             )
 
-elif uploaded_a is not None or uploaded_b is not None:
-    st.info("Please upload both images to start stitching.")
-else:
-    st.info("Upload two overlapping photographs to get started.")
+            st.stop()
 
-st.divider()
-st.caption("Image Stitching Studio • Built with Python, OpenCV, and Streamlit")
+
+# ============================================================
+# DISPLAY PIPELINE RESULTS
+# ============================================================
+
+if "stitch_result" in st.session_state:
+
+    result = st.session_state["stitch_result"]
+
+    steps = result["steps"]
+
+    info = result["info"]
+
+    panorama = result["panorama"]
+
+    st.divider()
+
+    st.header("Complete Stitching Pipeline")
+
+    st.success(
+        "The processing pipeline has completed. "
+        "Explore each stage below."
+    )
+
+    # ========================================================
+    # STEP 1: FEATURE DETECTION
+    # ========================================================
+
+    st.header("Step 1 — SIFT Feature Detection")
+
+    st.markdown(
+        """
+        SIFT identifies distinctive visual features such as
+        corners, edges, textures, and local structures.
+
+        These features help identify corresponding locations
+        between the two images.
+        """
+    )
+
+    metric_col_a, metric_col_b = st.columns(2)
+
+    with metric_col_a:
+
+        st.metric(
+            "Features in Image A",
+            f"{info['keypoints_a']:,}"
+        )
+
+    with metric_col_b:
+
+        st.metric(
+            "Features in Image B",
+            f"{info['keypoints_b']:,}"
+        )
+
+    col_a, col_b = st.columns(2)
+
+    with col_a:
+
+        st.subheader("Image A — Detected Features")
+
+        display_image(
+            steps["keypoints_a"]
+        )
+
+    with col_b:
+
+        st.subheader("Image B — Detected Features")
+
+        display_image(
+            steps["keypoints_b"]
+        )
+
+    st.divider()
+
+    # ========================================================
+    # STEP 2: FEATURE MATCHING
+    # ========================================================
+
+    st.header("Step 2 — Feature Matching")
+
+    st.markdown(
+        """
+        The Brute-Force matcher compares SIFT descriptors
+        between the two images.
+
+        The Lowe ratio test removes ambiguous matches.
+        The remaining matches are used to estimate the
+        geometric relationship between the images.
+        """
+    )
+
+    col_a, col_b, col_c = st.columns(3)
+
+    with col_a:
+
+        st.metric(
+            "Candidate Match Pairs",
+            f"{info['candidate_matches']:,}"
+        )
+
+    with col_b:
+
+        st.metric(
+            "Good Matches",
+            f"{info['good_matches']:,}"
+        )
+
+    with col_c:
+
+        st.metric(
+            "Matches Used",
+            f"{info['used_matches']:,}"
+        )
+
+    st.subheader("Matching Visualization")
+
+    display_image(
+        steps["matches"],
+        "Corresponding feature points between Image A and Image B"
+    )
+
+    st.caption(
+        "Lines connect matched feature points. "
+        "The visualization is limited to selected matches "
+        "for readability."
+    )
+
+    st.divider()
+
+    # ========================================================
+    # STEP 3: RANSAC
+    # ========================================================
+
+    st.header("Step 3 — RANSAC Geometric Verification")
+
+    st.markdown(
+        """
+        RANSAC estimates a homography using matched points.
+
+        It separates geometrically consistent matches
+        (inliers) from inconsistent matches (outliers).
+        """
+    )
+
+    col_a, col_b, col_c = st.columns(3)
+
+    with col_a:
+
+        st.metric(
+            "Inliers",
+            f"{info['inliers']:,}"
+        )
+
+    with col_b:
+
+        st.metric(
+            "Outliers",
+            f"{info['outliers']:,}"
+        )
+
+    with col_c:
+
+        st.metric(
+            "Inlier Ratio",
+            f"{info['inlier_ratio']:.2%}"
+        )
+
+    st.subheader("Geometrically Valid Matches")
+
+    display_image(
+        steps["inliers"],
+        "RANSAC inlier matches"
+    )
+
+    st.subheader("Rejected Matches")
+
+    display_image(
+        steps["outliers"],
+        "RANSAC outlier matches"
+    )
+
+    st.divider()
+
+    # ========================================================
+    # STEP 4: ALIGNMENT
+    # ========================================================
+
+    st.header("Step 4 — Image Alignment")
+
+    st.markdown(
+        """
+        The homography matrix describes the perspective
+        transformation required to map Image B into
+        Image A's coordinate system.
+
+        This overlay allows you to visually inspect
+        the alignment of the overlapping regions.
+        """
+    )
+
+    st.subheader("Aligned Overlay")
+
+    display_image(
+        steps["alignment"],
+        "Alignment overlay: overlapping areas are blended for inspection"
+    )
+
+    st.subheader("Homography Matrix")
+
+    st.code(
+        np.array(info["homography"]),
+        language="text"
+    )
+
+    st.divider()
+
+    # ========================================================
+    # STEP 5: PERSPECTIVE WARPING
+    # ========================================================
+
+    st.header("Step 5 — Perspective Warping")
+
+    st.markdown(
+        """
+        Both images are projected onto a common canvas.
+
+        Image A is translated to the canvas, while Image B
+        is transformed using the homography matrix.
+        """
+    )
+
+    col_a, col_b = st.columns(2)
+
+    with col_a:
+
+        st.subheader("Warped Image A")
+
+        display_image(
+            steps["warped_a"]
+        )
+
+    with col_b:
+
+        st.subheader("Warped Image B")
+
+        display_image(
+            steps["warped_b"]
+        )
+
+    st.info(
+        f"Common canvas dimensions: "
+        f"{info['canvas_width']} x "
+        f"{info['canvas_height']} pixels"
+    )
+
+    st.divider()
+
+    # ========================================================
+    # STEP 6: BRIGHTNESS COMPENSATION
+    # ========================================================
+
+    st.header("Step 6 — Brightness Compensation")
+
+    st.markdown(
+        """
+        The overlapping regions are sampled to estimate
+        channel-wise brightness differences.
+
+        Image B is adjusted to make its brightness more
+        consistent with Image A.
+        """
+    )
+
+    col_a, col_b, col_c = st.columns(3)
+
+    with col_a:
+
+        st.metric(
+            "Blue Channel Gain",
+            f"{info['brightness_gains'][0]:.3f}"
+        )
+
+    with col_b:
+
+        st.metric(
+            "Green Channel Gain",
+            f"{info['brightness_gains'][1]:.3f}"
+        )
+
+    with col_c:
+
+        st.metric(
+            "Red Channel Gain",
+            f"{info['brightness_gains'][2]:.3f}"
+        )
+
+    st.subheader("Brightness-Adjusted Image B")
+
+    display_image(
+        steps["brightness_adjusted_b"],
+        "Image B after brightness compensation"
+    )
+
+    st.divider()
+
+    # ========================================================
+    # STEP 7: FEATHER BLENDING
+    # ========================================================
+
+    st.header("Step 7 — Feather Blending")
+
+    st.markdown(
+        """
+        Distance transforms calculate the distance of each
+        pixel from the image boundaries.
+
+        These distances are used to calculate blending weights.
+        Pixels farther from an image boundary receive greater
+        weight, while overlapping regions are smoothly combined.
+        """
+    )
+
+    st.subheader("Blended Panorama")
+
+    display_image(
+        steps["blended"],
+        "Panorama after feather blending"
+    )
+
+    st.divider()
+
+    # ========================================================
+    # STEP 8: FINAL CROPPING
+    # ========================================================
+
+    st.header("Step 8 — Final Cropping")
+
+    st.markdown(
+        """
+        Empty regions around the panorama are removed
+        by cropping to the bounding rectangle containing
+        valid image pixels.
+        """
+    )
+
+    col_a, col_b = st.columns(2)
+
+    with col_a:
+
+        st.metric(
+            "Final Width",
+            f"{info['final_width']:,} pixels"
+        )
+
+    with col_b:
+
+        st.metric(
+            "Final Height",
+            f"{info['final_height']:,} pixels"
+        )
+
+    st.subheader("Final Panorama")
+
+    display_image(
+        panorama,
+        "Final cropped panorama"
+    )
+
+    # ========================================================
+    # DOWNLOAD
+    # ========================================================
+
+    panorama_bytes = create_download_image(
+        panorama
+    )
+
+    st.download_button(
+        label="⬇️ Download Final Panorama",
+        data=panorama_bytes,
+        file_name="stitched_panorama.jpg",
+        mime="image/jpeg",
+        type="primary",
+        use_container_width=True
+    )
+
+    st.divider()
+
+    # ========================================================
+    # SUMMARY
+    # ========================================================
+
+    st.header("Pipeline Summary")
+
+    st.markdown(
+        f"""
+        | Processing stage | Result |
+        |---|---:|
+        | Features in Image A | {info['keypoints_a']:,} |
+        | Features in Image B | {info['keypoints_b']:,} |
+        | Good matches | {info['good_matches']:,} |
+        | Matches used | {info['used_matches']:,} |
+        | RANSAC inliers | {info['inliers']:,} |
+        | RANSAC outliers | {info['outliers']:,} |
+        | Inlier ratio | {info['inlier_ratio']:.2%} |
+        | Overlap pixels | {info['overlap_pixels']:,} |
+        | Final width | {info['final_width']:,} |
+        | Final height | {info['final_height']:,} |
+        """
+    )
+
+else:
+
+    st.info(
+        "Upload both images and click "
+        "'Start Stitching Pipeline' to begin."
+    )
