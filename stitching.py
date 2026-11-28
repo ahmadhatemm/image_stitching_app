@@ -86,8 +86,8 @@ def stitch_images(
     original_size_b = image_b.shape[:2]
 
     # Resize actual processing images
-    image_a = resize_input_image(image_a, max_width=2000)
-    image_b = resize_input_image(image_b, max_width=2000)
+    image_a = resize_input_image(image_a, max_width=1500)
+    image_b = resize_input_image(image_b, max_width=1500)
 
     # Store dimensions for comparison
     info["original_size_a"] = original_size_a
