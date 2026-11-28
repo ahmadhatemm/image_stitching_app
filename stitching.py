@@ -4,7 +4,9 @@
 
 import cv2
 import numpy as np
-
+class PanoramaTooLargeError(Exception):
+    """Raised when the calculated panorama exceeds the pixel limit."""
+    pass
 
 def resize_for_display(image, max_width=1200, max_height=900):
     """Resize an image for visualization while preserving its aspect ratio."""
@@ -45,7 +47,7 @@ def resize_input_image(image, max_width=2000):
     )
 
 
-def stitch_images(
+def stitch_once(
     image_a,
     image_b,
     max_matches=1500,
@@ -69,35 +71,18 @@ def stitch_images(
 
     def update_progress(message):
         if progress_callback:
-            progress_callback(message)
-
-    # ========================================================
-    # STEP 0: ORIGINAL IMAGES
+            progress_callback(message)    # ========================================================
+    # STEP 0: PREPARE IMAGES
     # ========================================================
 
-# ========================================================
-# STEP 0: ORIGINAL IMAGES AND RESIZING
-# ========================================================
+    update_progress("Preparing images...")
 
-    update_progress("Preparing and resizing original images...")
-
-    # Preserve original dimensions
-    original_size_a = image_a.shape[:2]
-    original_size_b = image_b.shape[:2]
-
-    # Resize actual processing images
-    image_a = resize_input_image(image_a, max_width=1500)
-    image_b = resize_input_image(image_b, max_width=1500)
-
-    # Store dimensions for comparison
-    info["original_size_a"] = original_size_a
-    info["original_size_b"] = original_size_b
-
-    info["processed_size_a"] = image_a.shape[:2]
-    info["processed_size_b"] = image_b.shape[:2]
+    image_a = image_a.copy()
+    image_b = image_b.copy()
 
     steps["original_a"] = image_a.copy()
     steps["original_b"] = image_b.copy()
+
     info["image_a_size"] = image_a.shape[:2]
     info["image_b_size"] = image_b.shape[:2]
 
@@ -382,12 +367,11 @@ def stitch_images(
     info["canvas_pixels"] = total_pixels
 
     if total_pixels > max_panorama_pixels:
-        raise ValueError(
+        raise PanoramaTooLargeError(
             f"Panorama canvas is too large: "
             f"{canvas_width} x {canvas_height} "
             f"({total_pixels:,} pixels). "
-            f"Limit is {max_panorama_pixels:,} pixels. "
-            "Try smaller images."
+            f"Limit is {max_panorama_pixels:,} pixels."
         )
 
     # Translation matrix to shift negative coordinates
@@ -679,3 +663,112 @@ def stitch_images(
     del mask_a, mask_b
 
     return panorama, info, steps
+# ============================================================
+# AUTOMATIC RESOLUTION AND RETRY CONTROLLER
+# ============================================================
+
+def stitch_images(
+    image_a,
+    image_b,
+    max_matches=1500,
+    ratio_threshold=0.75,
+    ransac_threshold=5.0,
+    max_panorama_pixels=12_000_000,
+    sample_step=4,
+    strip_height=100,
+    progress_callback=None
+):
+    """
+    Automatically retries stitching at progressively smaller
+    image resolutions if the panorama exceeds the pixel limit.
+    """
+
+    original_size_a = image_a.shape[:2]
+    original_size_b = image_b.shape[:2]
+
+    # Full resolution first, then progressively smaller.
+    scales = [1.0, 0.85, 0.70, 0.55, 0.40, 0.30, 0.20]
+
+    last_error = None
+
+    for attempt, scale in enumerate(scales, start=1):
+
+        if progress_callback:
+            progress_callback(
+                f"Stitching attempt {attempt}/{len(scales)} "
+                f"at {scale * 100:.0f}% resolution..."
+            )
+
+        # Always resize from the original images,
+        # never from an already reduced image.
+        if scale == 1.0:
+            current_a = image_a.copy()
+            current_b = image_b.copy()
+
+        else:
+            def resize_image(image):
+                h, w = image.shape[:2]
+
+                new_w = max(1, int(w * scale))
+                new_h = max(1, int(h * scale))
+
+                return cv2.resize(
+                    image,
+                    (new_w, new_h),
+                    interpolation=cv2.INTER_AREA
+                )
+
+            current_a = resize_image(image_a)
+            current_b = resize_image(image_b)
+
+        try:
+
+            panorama, info, steps = _stitch_once(
+                current_a,
+                current_b,
+                max_matches=max_matches,
+                ratio_threshold=ratio_threshold,
+                ransac_threshold=ransac_threshold,
+                max_panorama_pixels=max_panorama_pixels,
+                sample_step=sample_step,
+                strip_height=strip_height,
+                progress_callback=progress_callback
+            )
+
+            # Record automatic resizing information.
+            info["original_size_a"] = original_size_a
+            info["original_size_b"] = original_size_b
+
+            info["processed_size_a"] = current_a.shape[:2]
+            info["processed_size_b"] = current_b.shape[:2]
+
+            info["processing_scale"] = scale
+            info["processing_attempt"] = attempt
+
+            info["automatic_resize_used"] = scale < 1.0
+
+            if progress_callback:
+                progress_callback(
+                    f"Successfully stitched images at "
+                    f"{scale * 100:.0f}% resolution."
+                )
+
+            return panorama, info, steps
+
+        except PanoramaTooLargeError as error:
+
+            last_error = error
+
+            if progress_callback:
+                progress_callback(
+                    f"Panorama too large at {scale * 100:.0f}%. "
+                    "Trying a smaller resolution..."
+                )
+
+            del current_a, current_b
+
+    raise ValueError(
+        "Could not create a panorama within the processing limit "
+        "even after automatic resizing. "
+        f"Last error: {last_error}"
+    )
