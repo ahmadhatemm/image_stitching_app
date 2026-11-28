@@ -79,38 +79,36 @@ def stitch_images(
 # STEP 0: ORIGINAL IMAGES AND RESIZING
 # ========================================================
 
-update_progress("Preparing and resizing original images...")
+    update_progress("Preparing and resizing original images...")
 
-# Preserve original dimensions
-original_size_a = image_a.shape[:2]
-original_size_b = image_b.shape[:2]
+    # Preserve original dimensions
+    original_size_a = image_a.shape[:2]
+    original_size_b = image_b.shape[:2]
 
-# Resize actual processing images
-image_a = resize_input_image(image_a, max_width=2000)
-image_b = resize_input_image(image_b, max_width=2000)
+    # Resize actual processing images
+    image_a = resize_input_image(image_a, max_width=2000)
+    image_b = resize_input_image(image_b, max_width=2000)
 
-# Store dimensions for comparison
-info["original_size_a"] = original_size_a
-info["original_size_b"] = original_size_b
+    # Store dimensions for comparison
+    info["original_size_a"] = original_size_a
+    info["original_size_b"] = original_size_b
 
-info["processed_size_a"] = image_a.shape[:2]
-info["processed_size_b"] = image_b.shape[:2]
+    info["processed_size_a"] = image_a.shape[:2]
+    info["processed_size_b"] = image_b.shape[:2]
 
-steps["original_a"] = image_a.copy()
-steps["original_b"] = image_b.copy()
-
+    steps["original_a"] = image_a.copy()
+    steps["original_b"] = image_b.copy()
     info["image_a_size"] = image_a.shape[:2]
     info["image_b_size"] = image_b.shape[:2]
 
-    # ========================================================
-    # STEP 1: SIFT FEATURE DETECTION
-    # ========================================================
+        # ========================================================
+        # STEP 1: SIFT FEATURE DETECTION
+        # ========================================================
 
     update_progress("Detecting SIFT features...")
 
     gray_a = cv2.cvtColor(image_a, cv2.COLOR_BGR2GRAY)
     gray_b = cv2.cvtColor(image_b, cv2.COLOR_BGR2GRAY)
-
     sift = cv2.SIFT_create()
 
     keypoints_a, descriptors_a = sift.detectAndCompute(
@@ -120,7 +118,6 @@ steps["original_b"] = image_b.copy()
     keypoints_b, descriptors_b = sift.detectAndCompute(
         gray_b, None
     )
-
     if descriptors_a is None or descriptors_b is None:
         raise ValueError(
             "No usable features were detected in one or both images."
