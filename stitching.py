@@ -25,6 +25,25 @@ def resize_for_display(image, max_width=1200, max_height=900):
 
     return image.copy()
 
+def resize_input_image(image, max_width=2000):
+    """Resize input images while preserving aspect ratio."""
+
+    h, w = image.shape[:2]
+
+    if w <= max_width:
+        return image.copy()
+
+    scale = max_width / w
+
+    new_width = int(w * scale)
+    new_height = int(h * scale)
+
+    return cv2.resize(
+        image,
+        (new_width, new_height),
+        interpolation=cv2.INTER_AREA
+    )
+
 
 def stitch_images(
     image_a,
@@ -56,16 +75,32 @@ def stitch_images(
     # STEP 0: ORIGINAL IMAGES
     # ========================================================
 
-    update_progress("Preparing original images...")
+# ========================================================
+# STEP 0: ORIGINAL IMAGES AND RESIZING
+# ========================================================
 
-    image_a = image_a.copy()
-    image_b = image_b.copy()
+update_progress("Preparing and resizing original images...")
 
-    steps["original_a"] = image_a.copy()
-    steps["original_b"] = image_b.copy()
+# Preserve original dimensions
+original_size_a = image_a.shape[:2]
+original_size_b = image_b.shape[:2]
 
-    info["image_a_size"] = image_a.shape[:2]
-    info["image_b_size"] = image_b.shape[:2]
+# Resize actual processing images
+image_a = resize_input_image(image_a, max_width=2000)
+image_b = resize_input_image(image_b, max_width=2000)
+
+# Store dimensions for comparison
+info["original_size_a"] = original_size_a
+info["original_size_b"] = original_size_b
+
+info["processed_size_a"] = image_a.shape[:2]
+info["processed_size_b"] = image_b.shape[:2]
+
+steps["original_a"] = image_a.copy()
+steps["original_b"] = image_b.copy()
+
+info["image_a_size"] = image_a.shape[:2]
+info["image_b_size"] = image_b.shape[:2]
 
     # ========================================================
     # STEP 1: SIFT FEATURE DETECTION
