@@ -99,8 +99,8 @@ info["processed_size_b"] = image_b.shape[:2]
 steps["original_a"] = image_a.copy()
 steps["original_b"] = image_b.copy()
 
-info["image_a_size"] = image_a.shape[:2]
-info["image_b_size"] = image_b.shape[:2]
+    info["image_a_size"] = image_a.shape[:2]
+    info["image_b_size"] = image_b.shape[:2]
 
     # ========================================================
     # STEP 1: SIFT FEATURE DETECTION
