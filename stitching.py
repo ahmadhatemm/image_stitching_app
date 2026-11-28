@@ -1,19 +1,29 @@
-"""
-Core image-stitching pipeline.
+# ============================================================
+# IMAGE STITCHING PIPELINE
+# ============================================================
 
-Input images must be OpenCV BGR uint8 images.
-The function returns a full-resolution BGR panorama plus diagnostics.
-"""
-
-import gc
 import cv2
 import numpy as np
 
 
-def _notify(callback, message):
-    """Send a progress message to the UI, if a callback was provided."""
-    if callback is not None:
-        callback(message)
+def resize_for_display(image, max_width=1200, max_height=900):
+    """Resize an image for visualization while preserving its aspect ratio."""
+
+    h, w = image.shape[:2]
+
+    scale = min(max_width / w, max_height / h, 1.0)
+
+    if scale < 1.0:
+        new_w = int(w * scale)
+        new_h = int(h * scale)
+
+        return cv2.resize(
+            image,
+            (new_w, new_h),
+            interpolation=cv2.INTER_AREA
+        )
+
+    return image.copy()
 
 
 def stitch_images(
@@ -25,367 +35,615 @@ def stitch_images(
     max_panorama_pixels=12_000_000,
     sample_step=4,
     strip_height=100,
-    progress_callback=None,
+    progress_callback=None
 ):
     """
-    Stitch Image B onto Image A using SIFT, feature matching, RANSAC,
-    projective warping, brightness compensation, and feather blending.
+    Stitch two images and return:
 
-    Parameters
-    ----------
-    image_a, image_b : numpy.ndarray
-        Color images in BGR format, normally uint8.
-    max_matches : int
-        Maximum number of Lowe-ratio-test matches used by RANSAC.
-    ratio_threshold : float
-        Lowe's ratio-test threshold.
-    ransac_threshold : float
-        RANSAC reprojection threshold in pixels.
-    max_panorama_pixels : int
-        Safety limit for the panorama canvas.
-    sample_step : int
-        Sample spacing for brightness estimation.
-    strip_height : int
-        Number of panorama rows blended at a time.
-    progress_callback : callable or None
-        Optional function receiving short progress messages.
-
-    Returns
-    -------
-    panorama : numpy.ndarray
-        Full-resolution stitched panorama in BGR format.
-    info : dict
-        Diagnostics about keypoints, matches, homography, and output size.
+        panorama: final cropped panorama
+        info: numerical processing information
+        steps: dictionary of intermediate visualizations
     """
 
-    # ------------------------------
-    # 0. Validate input images
-    # ------------------------------
-    if image_a is None or image_b is None:
-        raise ValueError("Please provide two valid images.")
+    steps = {}
+    info = {}
 
-    if not isinstance(image_a, np.ndarray) or not isinstance(image_b, np.ndarray):
-        raise TypeError("Both inputs must be NumPy image arrays.")
+    def update_progress(message):
+        if progress_callback:
+            progress_callback(message)
 
-    if image_a.ndim != 3 or image_b.ndim != 3:
-        raise ValueError("Both images must be color images.")
+    # ========================================================
+    # STEP 0: ORIGINAL IMAGES
+    # ========================================================
 
-    if image_a.shape[2] != 3 or image_b.shape[2] != 3:
-        raise ValueError("Both images must have three color channels.")
+    update_progress("Preparing original images...")
 
-    if image_a.dtype != np.uint8 or image_b.dtype != np.uint8:
-        raise ValueError("Images must use 8-bit color values (uint8).")
+    image_a = image_a.copy()
+    image_b = image_b.copy()
 
-    if min(image_a.shape[:2]) < 10 or min(image_b.shape[:2]) < 10:
-        raise ValueError("One of the images is too small to stitch reliably.")
+    steps["original_a"] = image_a.copy()
+    steps["original_b"] = image_b.copy()
 
-    info = {
-        "image_a_size": (int(image_a.shape[1]), int(image_a.shape[0])),
-        "image_b_size": (int(image_b.shape[1]), int(image_b.shape[0])),
-    }
+    info["image_a_size"] = image_a.shape[:2]
+    info["image_b_size"] = image_b.shape[:2]
 
-    # ------------------------------
-    # 1. SIFT feature detection
-    # ------------------------------
-    _notify(progress_callback, "Detecting SIFT features...")
+    # ========================================================
+    # STEP 1: SIFT FEATURE DETECTION
+    # ========================================================
+
+    update_progress("Detecting SIFT features...")
 
     gray_a = cv2.cvtColor(image_a, cv2.COLOR_BGR2GRAY)
     gray_b = cv2.cvtColor(image_b, cv2.COLOR_BGR2GRAY)
 
-    sift = cv2.SIFT_create(nfeatures=0)
-    keypoints_a, descriptors_a = sift.detectAndCompute(gray_a, None)
-    keypoints_b, descriptors_b = sift.detectAndCompute(gray_b, None)
+    sift = cv2.SIFT_create()
+
+    keypoints_a, descriptors_a = sift.detectAndCompute(
+        gray_a, None
+    )
+
+    keypoints_b, descriptors_b = sift.detectAndCompute(
+        gray_b, None
+    )
+
+    if descriptors_a is None or descriptors_b is None:
+        raise ValueError(
+            "No usable features were detected in one or both images."
+        )
 
     info["keypoints_a"] = len(keypoints_a)
     info["keypoints_b"] = len(keypoints_b)
 
-    if descriptors_a is None or descriptors_b is None:
-        raise ValueError(
-            "SIFT could not find enough features. Try clearer images "
-            "with more texture and overlap."
-        )
+    # Draw detected keypoints
 
-    if len(keypoints_a) < 4 or len(keypoints_b) < 4:
-        raise ValueError("Not enough keypoints were detected in the images.")
+    keypoint_image_a = cv2.drawKeypoints(
+        image_a,
+        keypoints_a,
+        None,
+        flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS
+    )
 
-    # ------------------------------
-    # 2. Feature matching
-    # ------------------------------
-    _notify(progress_callback, "Matching image features...")
+    keypoint_image_b = cv2.drawKeypoints(
+        image_b,
+        keypoints_b,
+        None,
+        flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS
+    )
+
+    steps["keypoints_a"] = keypoint_image_a
+    steps["keypoints_b"] = keypoint_image_b
+
+    # ========================================================
+    # STEP 2: FEATURE MATCHING
+    # ========================================================
+
+    update_progress("Matching features...")
 
     matcher = cv2.BFMatcher(cv2.NORM_L2)
-    candidate_pairs = matcher.knnMatch(descriptors_a, descriptors_b, k=2)
+
+    raw_matches = matcher.knnMatch(
+        descriptors_a,
+        descriptors_b,
+        k=2
+    )
 
     good_matches = []
-    for pair in candidate_pairs:
-        if len(pair) >= 2:
-            best, second = pair
-            if best.distance < ratio_threshold * second.distance:
-                good_matches.append(best)
 
-    info["candidate_pairs"] = len(candidate_pairs)
-    info["good_matches_before_limit"] = len(good_matches)
+    for pair in raw_matches:
 
-    good_matches.sort(key=lambda match: match.distance)
-    good_matches = good_matches[:max_matches]
-    info["matches_used"] = len(good_matches)
+        if len(pair) < 2:
+            continue
+
+        m, n = pair
+
+        if m.distance < ratio_threshold * n.distance:
+            good_matches.append(m)
+
+    info["candidate_matches"] = len(raw_matches)
+    info["good_matches"] = len(good_matches)
 
     if len(good_matches) < 4:
         raise ValueError(
-            "Fewer than four reliable feature matches were found. "
-            "Try images with more shared visual content."
+            "Not enough matching features. "
+            "Try images with more overlapping areas."
         )
 
-    # ------------------------------
-    # 3. Homography estimation
-    # ------------------------------
-    _notify(progress_callback, "Estimating image alignment (RANSAC)...")
+    # Sort matches by distance
 
-    points_a = np.float32(
-        [keypoints_a[m.queryIdx].pt for m in good_matches]
-    ).reshape(-1, 1, 2)
+    good_matches = sorted(
+        good_matches,
+        key=lambda match: match.distance
+    )
 
-    points_b = np.float32(
-        [keypoints_b[m.trainIdx].pt for m in good_matches]
-    ).reshape(-1, 1, 2)
+    # Limit matches used for homography
 
-    homography, inlier_mask = cv2.findHomography(
+    used_matches = good_matches[:max_matches]
+
+    info["used_matches"] = len(used_matches)
+
+    # Draw a limited number of matches for visualization
+
+    visual_matches = used_matches[:100]
+
+    display_a = resize_for_display(image_a, 1000, 800)
+    display_b = resize_for_display(image_b, 1000, 800)
+
+    # Scale keypoint coordinates to match the visualization images
+
+    scale_a = display_a.shape[1] / image_a.shape[1]
+    scale_b = display_b.shape[1] / image_b.shape[1]
+
+    display_keypoints_a = [
+        cv2.KeyPoint(
+            kp.pt[0] * scale_a,
+            kp.pt[1] * scale_a,
+            kp.size * scale_a,
+            kp.angle,
+            kp.response,
+            kp.octave,
+            kp.class_id
+        )
+        for kp in keypoints_a
+    ]
+
+    display_keypoints_b = [
+        cv2.KeyPoint(
+            kp.pt[0] * scale_b,
+            kp.pt[1] * scale_b,
+            kp.size * scale_b,
+            kp.angle,
+            kp.response,
+            kp.octave,
+            kp.class_id
+        )
+        for kp in keypoints_b
+    ]
+
+    matches_visualization = cv2.drawMatches(
+        display_a,
+        display_keypoints_a,
+        display_b,
+        display_keypoints_b,
+        visual_matches,
+        None,
+        flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS
+    )
+
+    steps["matches"] = matches_visualization
+
+    # ========================================================
+    # STEP 3: HOMOGRAPHY AND RANSAC ALIGNMENT
+    # ========================================================
+
+    update_progress("Estimating homography and alignment...")
+
+    # Homography maps points from B to A
+
+    points_a = np.float32([
+        keypoints_a[m.queryIdx].pt
+        for m in used_matches
+    ]).reshape(-1, 1, 2)
+
+    points_b = np.float32([
+        keypoints_b[m.trainIdx].pt
+        for m in used_matches
+    ]).reshape(-1, 1, 2)
+
+    H, inlier_mask = cv2.findHomography(
         points_b,
         points_a,
         cv2.RANSAC,
         ransac_threshold,
         maxIters=2000,
-        confidence=0.995,
+        confidence=0.995
     )
 
-    if homography is None or inlier_mask is None:
+    if H is None or inlier_mask is None:
         raise ValueError(
-            "Homography estimation failed. The images may not overlap "
-            "enough or may not show the same scene."
+            "Homography estimation failed. "
+            "Try different images with more overlap."
         )
 
-    inlier_count = int(inlier_mask.sum())
-    inlier_ratio = inlier_count / len(good_matches)
+    inlier_mask = inlier_mask.ravel().astype(bool)
 
-    info["ransac_inliers"] = inlier_count
-    info["inlier_ratio"] = float(inlier_ratio)
-    info["homography"] = homography.tolist()
-
-    # A very low ratio is a warning, not an automatic failure.
-    if inlier_ratio < 0.10:
-        info["alignment_warning"] = (
-            "The inlier ratio is low. The panorama may be misaligned."
+    inlier_matches = [
+        match
+        for match, is_inlier in zip(
+            used_matches, inlier_mask
         )
+        if is_inlier
+    ]
 
-    # Feature data is no longer needed after estimating H.
-    del gray_a, gray_b, descriptors_a, descriptors_b
-    del keypoints_a, keypoints_b, candidate_pairs
-    del good_matches, points_a, points_b, inlier_mask
-    gc.collect()
+    outlier_matches = [
+        match
+        for match, is_inlier in zip(
+            used_matches, inlier_mask
+        )
+        if not is_inlier
+    ]
 
-    # ------------------------------
-    # 4. Calculate panorama canvas
-    # ------------------------------
-    _notify(progress_callback, "Calculating panorama dimensions...")
+    info["inliers"] = int(np.sum(inlier_mask))
+    info["outliers"] = int(np.sum(~inlier_mask))
+    info["inlier_ratio"] = (
+        info["inliers"] / len(used_matches)
+    )
+    info["homography"] = H.tolist()
+
+    # Inlier/outlier visualization
+
+    inlier_visualization = cv2.drawMatches(
+        display_a,
+        display_keypoints_a,
+        display_b,
+        display_keypoints_b,
+        inlier_matches[:100],
+        None,
+        matchColor=(0, 255, 0),
+        flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS
+    )
+
+    outlier_visualization = cv2.drawMatches(
+        display_a,
+        display_keypoints_a,
+        display_b,
+        display_keypoints_b,
+        outlier_matches[:100],
+        None,
+        matchColor=(0, 0, 255),
+        flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS
+    )
+
+    steps["inliers"] = inlier_visualization
+    steps["outliers"] = outlier_visualization
+
+    # ========================================================
+    # STEP 4: CALCULATE COMMON PANORAMA CANVAS
+    # ========================================================
+
+    update_progress("Calculating panorama canvas...")
 
     h_a, w_a = image_a.shape[:2]
     h_b, w_b = image_b.shape[:2]
 
     corners_a = np.float32([
-        [0, 0], [w_a, 0], [w_a, h_a], [0, h_a]
+        [0, 0],
+        [w_a, 0],
+        [w_a, h_a],
+        [0, h_a]
     ]).reshape(-1, 1, 2)
 
     corners_b = np.float32([
-        [0, 0], [w_b, 0], [w_b, h_b], [0, h_b]
+        [0, 0],
+        [w_b, 0],
+        [w_b, h_b],
+        [0, h_b]
     ]).reshape(-1, 1, 2)
 
-    transformed_corners_b = cv2.perspectiveTransform(corners_b, homography)
-    all_corners = np.concatenate((corners_a, transformed_corners_b), axis=0)
+    transformed_corners_b = cv2.perspectiveTransform(
+        corners_b,
+        H
+    )
 
-    min_x = int(np.floor(all_corners[:, 0, 0].min()))
-    min_y = int(np.floor(all_corners[:, 0, 1].min()))
-    max_x = int(np.ceil(all_corners[:, 0, 0].max()))
-    max_y = int(np.ceil(all_corners[:, 0, 1].max()))
+    all_corners = np.concatenate(
+        [corners_a, transformed_corners_b],
+        axis=0
+    )
 
-    panorama_width = max_x - min_x
-    panorama_height = max_y - min_y
+    min_x, min_y = np.floor(
+        all_corners.min(axis=0).ravel()
+    ).astype(int)
 
-    if panorama_width <= 0 or panorama_height <= 0:
-        raise ValueError("The estimated panorama dimensions are invalid.")
+    max_x, max_y = np.ceil(
+        all_corners.max(axis=0).ravel()
+    ).astype(int)
 
-    panorama_pixels = panorama_width * panorama_height
+    canvas_width = int(max_x - min_x)
+    canvas_height = int(max_y - min_y)
 
-    info["panorama_canvas_size"] = (panorama_width, panorama_height)
-    info["panorama_canvas_pixels"] = int(panorama_pixels)
+    if canvas_width <= 0 or canvas_height <= 0:
+        raise ValueError("Invalid panorama canvas dimensions.")
 
-    if panorama_pixels > max_panorama_pixels:
+    total_pixels = canvas_width * canvas_height
+
+    info["canvas_width"] = canvas_width
+    info["canvas_height"] = canvas_height
+    info["canvas_pixels"] = total_pixels
+
+    if total_pixels > max_panorama_pixels:
         raise ValueError(
-            f"The estimated panorama is {panorama_width} × {panorama_height} "
-            f"({panorama_pixels:,} pixels), exceeding the safety limit of "
-            f"{max_panorama_pixels:,} pixels. Use smaller images or adjust "
-            "the panorama memory limit."
+            f"Panorama canvas is too large: "
+            f"{canvas_width} x {canvas_height} "
+            f"({total_pixels:,} pixels). "
+            f"Limit is {max_panorama_pixels:,} pixels. "
+            "Try smaller images."
         )
 
-    if panorama_width > 12000 or panorama_height > 12000:
-        raise ValueError(
-            "The estimated panorama is unusually wide or tall. "
-            "The estimated alignment may be incorrect."
-        )
+    # Translation matrix to shift negative coordinates
 
     translation = np.array([
         [1, 0, -min_x],
         [0, 1, -min_y],
-        [0, 0, 1],
+        [0, 0, 1]
     ], dtype=np.float64)
 
-    # ------------------------------
-    # 5. Warp both images and masks
-    # ------------------------------
-    _notify(progress_callback, "Warping the images...")
+    H_translated = translation @ H
 
-    output_size = (panorama_width, panorama_height)
+    # ========================================================
+    # STEP 5: PERSPECTIVE WARPING
+    # ========================================================
 
-    warped_a = cv2.warpPerspective(image_a, translation, output_size)
+    update_progress("Warping images onto panorama canvas...")
+
+    warped_a = cv2.warpPerspective(
+        image_a,
+        translation,
+        (canvas_width, canvas_height)
+    )
+
     warped_b = cv2.warpPerspective(
-        image_b, translation @ homography, output_size
+        image_b,
+        H_translated,
+        (canvas_width, canvas_height)
     )
 
     mask_a = cv2.warpPerspective(
         np.ones((h_a, w_a), dtype=np.uint8),
         translation,
-        output_size,
+        (canvas_width, canvas_height)
     )
+
     mask_b = cv2.warpPerspective(
         np.ones((h_b, w_b), dtype=np.uint8),
-        translation @ homography,
-        output_size,
+        H_translated,
+        (canvas_width, canvas_height)
     )
 
-    mask_a = (mask_a > 0).astype(np.uint8)
-    mask_b = (mask_b > 0).astype(np.uint8)
+    mask_a = mask_a.astype(bool)
+    mask_b = mask_b.astype(bool)
 
-    # ------------------------------
-    # 6. Brightness compensation
-    # ------------------------------
-    _notify(progress_callback, "Balancing image brightness...")
+    steps["warped_a"] = warped_a.copy()
+    steps["warped_b"] = warped_b.copy()
 
-    overlap = (mask_a == 1) & (mask_b == 1)
-    overlap_count = int(np.count_nonzero(overlap))
-    info["overlapping_pixels"] = overlap_count
+    # ========================================================
+    # STEP 6: ALIGNMENT OVERLAY
+    # ========================================================
 
-    if overlap_count > 0:
-        sample_mask = overlap[::sample_step, ::sample_step]
-        sample_a = warped_a[::sample_step, ::sample_step]
-        sample_b = warped_b[::sample_step, ::sample_step]
+    update_progress("Creating alignment visualization...")
+
+    overlap_mask = mask_a & mask_b
+
+    alignment_overlay = warped_a.copy()
+
+    alignment_overlay[overlap_mask] = (
+        0.5 * warped_a[overlap_mask].astype(np.float32)
+        + 0.5 * warped_b[overlap_mask].astype(np.float32)
+    ).astype(np.uint8)
+
+    # Show areas where only B exists
+
+    only_b = mask_b & ~mask_a
+
+    alignment_overlay[only_b] = warped_b[only_b]
+
+    steps["alignment"] = alignment_overlay
+
+    info["overlap_pixels"] = int(
+        np.sum(overlap_mask)
+    )
+
+    # ========================================================
+    # STEP 7: BRIGHTNESS COMPENSATION
+    # ========================================================
+
+    update_progress("Compensating brightness...")
+
+    if np.any(overlap_mask):
+
+        # Sample the overlap to avoid excessive memory use
+
+        sampled_mask = overlap_mask[
+            ::sample_step, ::sample_step
+        ]
+
+        sampled_a = warped_a[
+            ::sample_step, ::sample_step
+        ][sampled_mask]
+
+        sampled_b = warped_b[
+            ::sample_step, ::sample_step
+        ][sampled_mask]
 
         gains = []
-        for channel in range(3):
-            values_a = sample_a[:, :, channel][sample_mask]
-            values_b = sample_b[:, :, channel][sample_mask]
-
-            median_a = np.median(values_a) if values_a.size else 0
-            median_b = np.median(values_b) if values_b.size else 0
-
-            channel_gain = median_a / (median_b + 1e-6)
-            channel_gain = float(np.clip(channel_gain, 0.5, 2.0))
-            gains.append(channel_gain)
-
-            del values_a, values_b
 
         for channel in range(3):
-            warped_b[:, :, channel] = cv2.convertScaleAbs(
-                warped_b[:, :, channel],
-                alpha=gains[channel],
-                beta=0,
+
+            values_a = sampled_a[:, channel]
+            values_b = sampled_b[:, channel]
+
+            valid = (
+                (values_a > 5)
+                & (values_b > 5)
             )
 
-        info["brightness_gain_bgr"] = gains
-        del sample_mask, sample_a, sample_b
+            if np.any(valid):
+
+                median_a = np.median(
+                    values_a[valid]
+                )
+
+                median_b = np.median(
+                    values_b[valid]
+                )
+
+                gain = median_a / max(
+                    median_b, 1.0
+                )
+
+                gain = float(np.clip(
+                    gain, 0.5, 2.0
+                ))
+
+            else:
+                gain = 1.0
+
+            gains.append(gain)
+
+        del sampled_a, sampled_b, sampled_mask
+
     else:
-        info["brightness_gain_bgr"] = [1.0, 1.0, 1.0]
-        info["alignment_warning"] = (
-            "The warped images do not overlap. Check the image pair "
-            "and estimated alignment."
+        gains = [1.0, 1.0, 1.0]
+
+    info["brightness_gains"] = gains
+
+    # Apply gain channel by channel
+
+    adjusted_b = np.empty_like(warped_b)
+
+    for channel in range(3):
+
+        adjusted_b[:, :, channel] = cv2.convertScaleAbs(
+            warped_b[:, :, channel],
+            alpha=gains[channel]
         )
 
-    del overlap
-    gc.collect()
+    steps["brightness_adjusted_b"] = adjusted_b.copy()
 
-    # ------------------------------
-    # 7. Feather blending in strips
-    # ------------------------------
-    _notify(progress_callback, "Blending the panorama...")
+    # ========================================================
+    # STEP 8: FEATHER BLENDING
+    # ========================================================
 
-    distance_a = cv2.distanceTransform(mask_a, cv2.DIST_L2, 3)
-    distance_b = cv2.distanceTransform(mask_b, cv2.DIST_L2, 3)
+    update_progress("Calculating feather blending...")
 
-    panorama = np.zeros(
-        (panorama_height, panorama_width, 3),
-        dtype=np.uint8,
+    # Distance transforms measure distance from the image edges
+
+    distance_a = cv2.distanceTransform(
+        mask_a.astype(np.uint8),
+        cv2.DIST_L2,
+        3
     )
 
-    for y_start in range(0, panorama_height, strip_height):
-        y_end = min(y_start + strip_height, panorama_height)
+    distance_b = cv2.distanceTransform(
+        mask_b.astype(np.uint8),
+        cv2.DIST_L2,
+        3
+    )
 
-        a_strip = warped_a[y_start:y_end].astype(np.float32)
-        b_strip = warped_b[y_start:y_end].astype(np.float32)
+    # Allocate final blend image
 
-        da = distance_a[y_start:y_end]
-        db = distance_b[y_start:y_end]
-        ma = mask_a[y_start:y_end]
-        mb = mask_b[y_start:y_end]
+    blended = np.zeros_like(warped_a)
 
-        denominator = da + db + 1e-6
-        weight_a = da / denominator
-        weight_b = db / denominator
+    # Blend using horizontal strips to reduce memory usage
 
-        blended = (
-            a_strip * weight_a[:, :, None]
-            + b_strip * weight_b[:, :, None]
+    for start_y in range(0, canvas_height, strip_height):
+
+        end_y = min(
+            start_y + strip_height,
+            canvas_height
         )
 
-        only_a = (ma == 1) & (mb == 0)
-        only_b = (ma == 0) & (mb == 1)
+        strip_a = warped_a[start_y:end_y]
+        strip_b = adjusted_b[start_y:end_y]
 
-        blended[only_a] = a_strip[only_a]
-        blended[only_b] = b_strip[only_b]
+        strip_mask_a = mask_a[start_y:end_y]
+        strip_mask_b = mask_b[start_y:end_y]
 
-        panorama[y_start:y_end] = np.clip(
-            blended, 0, 255
-        ).astype(np.uint8)
+        dist_a = distance_a[start_y:end_y]
+        dist_b = distance_b[start_y:end_y]
 
-        del a_strip, b_strip, blended
-        del denominator, weight_a, weight_b, only_a, only_b
-        gc.collect()
+        weights_a = dist_a.astype(np.float32)
+        weights_b = dist_b.astype(np.float32)
 
-    del distance_a, distance_b, warped_a, warped_b
-    gc.collect()
+        total_weights = weights_a + weights_b
 
-    # ------------------------------
-    # 8. Crop empty borders
-    # ------------------------------
-    _notify(progress_callback, "Cropping empty borders...")
+        total_weights[total_weights == 0] = 1
 
-    valid_mask = cv2.bitwise_or(mask_a, mask_b)
-    coordinates = cv2.findNonZero(valid_mask)
+        weights_a = weights_a / total_weights
+        weights_b = weights_b / total_weights
 
-    if coordinates is None:
-        raise ValueError("No valid pixels were produced.")
+        # Only A exists
 
-    x, y, crop_width, crop_height = cv2.boundingRect(coordinates)
-    final_panorama = panorama[
-        y:y + crop_height,
-        x:x + crop_width
+        only_a = strip_mask_a & ~strip_mask_b
+
+        # Only B exists
+
+        only_b = strip_mask_b & ~strip_mask_a
+
+        # Both images exist
+
+        both = strip_mask_a & strip_mask_b
+
+        result = np.zeros_like(strip_a)
+
+        result[only_a] = strip_a[only_a]
+        result[only_b] = strip_b[only_b]
+
+        # Feather blending in overlap
+
+        if np.any(both):
+
+            wa = weights_a[both][:, None]
+            wb = weights_b[both][:, None]
+
+            result[both] = (
+                strip_a[both].astype(np.float32) * wa
+                + strip_b[both].astype(np.float32) * wb
+            ).astype(np.uint8)
+
+        blended[start_y:end_y] = result
+
+    steps["blended"] = blended.copy()
+
+    # ========================================================
+    # STEP 9: FINAL CROPPING
+    # ========================================================
+
+    update_progress("Cropping final panorama...")
+
+    valid_mask = mask_a | mask_b
+
+    rows = np.any(valid_mask, axis=1)
+    cols = np.any(valid_mask, axis=0)
+
+    if not np.any(rows) or not np.any(cols):
+        raise ValueError(
+            "Could not find valid panorama content."
+        )
+
+    y_indices = np.where(rows)[0]
+    x_indices = np.where(cols)[0]
+
+    y_min = y_indices[0]
+    y_max = y_indices[-1] + 1
+
+    x_min = x_indices[0]
+    x_max = x_indices[-1] + 1
+
+    panorama = blended[
+        y_min:y_max,
+        x_min:x_max
     ].copy()
 
-    info["output_size"] = (
-        int(final_panorama.shape[1]),
-        int(final_panorama.shape[0]),
+    steps["panorama"] = panorama.copy()
+
+    info["final_width"] = panorama.shape[1]
+    info["final_height"] = panorama.shape[0]
+
+    info["homography_translated"] = (
+        H_translated.tolist()
     )
 
-    del panorama, valid_mask, coordinates, mask_a, mask_b
-    gc.collect()
+    # ========================================================
+    # CLEANUP
+    # ========================================================
 
-    _notify(progress_callback, "Stitching completed.")
+    update_progress("Processing completed.")
 
-    return final_panorama, info
+    del gray_a, gray_b
+    del descriptors_a, descriptors_b
+    del raw_matches
+    del points_a, points_b
+    del overlap_mask, valid_mask
+    del distance_a, distance_b
+    del mask_a, mask_b
+
+    return panorama, info, steps
